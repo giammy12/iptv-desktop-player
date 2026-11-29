@@ -31,12 +31,20 @@ interface PlayerProps {
   onNext: () => void
 }
 
+interface ShakaErrorDetail {
+  code?: number
+  category?: number
+  severity?: number
+  data?: unknown[]
+  message?: string
+}
+
 interface ShakaPlayer {
   attach: (element: HTMLMediaElement) => Promise<void>
   configure: (config: Record<string, unknown>) => void
   load: (url: string) => Promise<unknown>
   destroy: () => Promise<void>
-  addEventListener: (type: string, listener: (event: { detail?: { message?: string; code?: number } }) => void) => void
+  addEventListener: (type: string, listener: (event: { detail?: ShakaErrorDetail }) => void) => void
 }
 
 interface ShakaNamespace {
@@ -44,17 +52,51 @@ interface ShakaNamespace {
   polyfill?: { installAll?: () => void }
 }
 
-function shakaErrorMessage(message: string): string {
-  if (/manifest|network|http|403|404|401/i.test(message)) {
-    return 'Shaka non ha potuto scaricare il manifest o i segmenti. Controlla token, rete e header.'
+const SHAKA_CATEGORIES: Record<number, string> = {
+  1: 'rete',
+  3: 'media',
+  4: 'manifest',
+  5: 'streaming',
+  6: 'DRM',
+  7: 'player',
+  9: 'storage',
+}
+
+function shakaErrorMessage(error: unknown): string {
+  const detail = error && typeof error === 'object' ? error as ShakaErrorDetail : {}
+  const code = Number(detail.code) || 0
+  const category = Number(detail.category) || 0
+  const data = Array.isArray(detail.data) ? detail.data : []
+  let explanation = ''
+
+  if (code === 1001) {
+    explanation = `Il server ha risposto HTTP ${String(data[1] ?? 'sconosciuto')}.`
+  } else if (code === 1010) {
+    explanation = 'Tentativi di download esauriti.'
+  } else if (code === 1011) {
+    explanation = 'Un segmento video richiesto non esiste.'
+  } else if ([1002, 1003, 1005, 1006, 1007].includes(code)) {
+    explanation = 'Errore di rete durante il download.'
+  } else if ([6000, 6001, 6010, 6012, 6020].includes(code)) {
+    explanation = 'Il canale è cifrato e non espone un sistema DRM/ClearKey utilizzabile.'
+  } else if ([6002, 6003, 6004, 6005, 6006, 6007, 6008].includes(code)) {
+    explanation = 'Inizializzazione DRM o richiesta di licenza non riuscita.'
+  } else if ([4000, 4001, 4002, 4008, 4015, 4016, 4017, 4032, 4036].includes(code)) {
+    explanation = 'Manifest non valido, non riconosciuto o non supportato.'
+  } else if ([4025, 4026, 4040].includes(code)) {
+    explanation = 'Codec o formato HLS non supportato.'
+  } else if (code === 3016) {
+    explanation = 'Il decoder video ha rifiutato il flusso.'
+  } else if (code === 3024) {
+    explanation = 'Riproduzione bloccata dalle restrizioni del browser.'
   }
-  if (/key system|drm|clearkey|license|eme/i.test(message)) {
-    return 'Il flusso richiede un sistema DRM non disponibile.'
-  }
-  if (/codec|not supported|unsupported/i.test(message)) {
-    return 'Il codec di questo canale non è supportato.'
-  }
-  return `Riproduzione Shaka non riuscita${message ? `: ${message}` : ''}.`
+
+  const details = [
+    explanation || detail.message || 'Errore di riproduzione.',
+    code ? `codice ${code}` : '',
+    category ? `categoria ${SHAKA_CATEGORIES[category] || category}` : '',
+  ].filter(Boolean)
+  return `Shaka: ${details.join(' · ')}`
 }
 
 const probeCache = new Map<string, ReturnType<typeof window.iptv.probeStream>>()
@@ -131,16 +173,16 @@ export function Player({ channel, favorite, programmes, now, onToggleFavorite, o
           player.configure({ drm: { clearKeys } })
         }
         player.addEventListener('error', (event) => {
-          const message = event.detail?.message || ''
           console.error('Shaka playback error', event.detail)
-          fail(shakaErrorMessage(message))
+          fail(shakaErrorMessage(event.detail))
         })
         await player.load(url)
         if (disposed) return
         setLoading(false)
         void video.play().catch(() => setPlaying(false))
       } catch (reason) {
-        fail(shakaErrorMessage(reason instanceof Error ? reason.message : 'errore sconosciuto'))
+        console.error('Shaka load error', reason)
+        fail(shakaErrorMessage(reason))
       }
     }
 

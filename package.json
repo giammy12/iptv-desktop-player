@@ -1,6 +1,6 @@
 {
   "name": "iptv-desktop-player",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "Player desktop IPTV con Shaka Player, HLS, DASH, ClearKey ed EPG XMLTV",
   "author": "IPTV Desktop",
   "license": "MIT",
