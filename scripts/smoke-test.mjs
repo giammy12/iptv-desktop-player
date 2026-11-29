@@ -125,19 +125,6 @@ try {
       response.end('#EXTM3U\n#EXTINF:-1 group-title="Test",Canale nella lista\nhttp://127.0.0.1/live.ts\n')
       return
     }
-    if (pathname === '/live.ts') {
-      if (request.headers['x-ts-header'] !== 'ok') {
-        response.writeHead(403).end('Header MPEG-TS mancante')
-        return
-      }
-      response.writeHead(200, { 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' })
-      response.write(segment)
-      const timer = setInterval(() => {
-        if (!response.destroyed) response.write(segment)
-      }, 1000)
-      response.on('close', () => clearInterval(timer))
-      return
-    }
     if (request.headers['user-agent'] !== 'SmokeAgent/1.0' || request.headers.referer !== 'https://smoke.example/' || request.headers['x-smoke-header'] !== 'ok') {
       response.writeHead(403).end('Header personalizzati mancanti')
       return
@@ -228,32 +215,6 @@ try {
   if (validRequests.length < 2) throw new Error(`Richiese HLS insufficienti: ${JSON.stringify(requests)}`)
   if (!result.favorite || !result.apiAvailable || result.videoWidth <= 0) throw new Error(`Verifica UI fallita: ${JSON.stringify(result)}`)
 
-  let mpegtsResult = null
-  if (process.env.IPTV_SMOKE_MPEGTS === '1') {
-    const mpegtsData = {
-      ...data,
-      playlists: [{ id: 'ts-list', name: 'MPEG-TS smoke test', type: 'url', url: `http://127.0.0.1:${mediaPort}/live.ts`, channelCount: 1 }],
-      channels: [{
-        id: 'ts-channel', playlistId: 'ts-list', name: 'Canale MPEG-TS',
-        url: `http://127.0.0.1:${mediaPort}/live.ts`, group: 'Test', position: 0,
-        headers: { 'X-Ts-Header': 'ok' },
-      }],
-      favorites: [],
-    }
-    await cdp.evaluate(`window.iptv.saveData(${JSON.stringify(mpegtsData)})`)
-    await cdp.send('Page.reload', { ignoreCache: true })
-    await waitFor(() => cdp.evaluate("document.querySelector('.player-channel h1')?.textContent === 'Canale MPEG-TS'"), 'caricamento canale MPEG-TS')
-    await waitFor(() => cdp.evaluate("document.querySelector('video')?.readyState >= 2 && document.querySelector('video')?.currentTime > 0"), 'riproduzione MPEG-TS', 30_000)
-    mpegtsResult = await cdp.evaluate(`({
-      readyState: document.querySelector('video')?.readyState,
-      currentTime: document.querySelector('video')?.currentTime,
-      videoWidth: document.querySelector('video')?.videoWidth,
-      videoHeight: document.querySelector('video')?.videoHeight,
-      error: document.querySelector('.video-error p')?.textContent,
-    })`)
-    if (!mpegtsResult.videoWidth || mpegtsResult.error) throw new Error(`Riproduzione MPEG-TS fallita: ${JSON.stringify(mpegtsResult)}`)
-  }
-
   let dashResult = null
   if (process.env.IPTV_SMOKE_DASH_URL) {
     const dashData = {
@@ -308,7 +269,7 @@ try {
   if (browserErrors.length > 0) throw new Error(`Errori nel renderer: ${browserErrors.join(' | ')}`)
 
   console.log('Smoke test superato')
-  console.log(JSON.stringify({ ...result, mpegts: mpegtsResult, dash: dashResult, web: webResult, requests: validRequests }, null, 2))
+  console.log(JSON.stringify({ ...result, dash: dashResult, web: webResult, requests: validRequests }, null, 2))
   socket.close()
 } catch (error) {
   const state = cdp ? await cdp.evaluate(`(() => {

@@ -1,6 +1,6 @@
 # IPTV Desktop
 
-App desktop per Windows e Linux che riproduce liste IPTV in formato **M3U/M3U8**, con player **HLS, MPEG-DASH e MPEG-TS**, ricerca, preferiti e guida **EPG XMLTV**.
+App desktop per Windows e Linux che riproduce liste IPTV in formato **M3U/M3U8**, con **Shaka Player** per HLS, MPEG-DASH e ClearKey, ricerca, preferiti e guida **EPG XMLTV**.
 
 ## Funzioni
 
@@ -10,8 +10,8 @@ App desktop per Windows e Linux che riproduce liste IPTV in formato **M3U/M3U8**
 - Supporto a header personalizzati tramite `#EXTVLCOPT`, `#EXTHTTP`, `#KODIPROP stream_headers` e parametri dopo `|` nell’URL.
 - Tipo di player dichiarato dalla lista tramite `#KODIPROP manifest_type` / `file_type` per ogni canale.
 - Supporto alle chiavi ClearKey estratte direttamente da `#KODIPROP license_type=clearkey` e `license_key`, incluse più coppie `keyId:key`.
-- Motore Shaka Player dedicato ai canali DASH con ClearKey.
-- Player HLS, MPEG-DASH, MPEG-TS e Shaka ClearKey con play/pausa, volume, schermo intero, canale precedente/successivo, qualità e tracce audio.
+- Shaka Player come unico motore per HLS, DASH e ClearKey.
+- Shaka Player per HLS, MPEG-DASH e ClearKey con play/pausa, volume, schermo intero e canale precedente/successivo.
 - Riconoscimento automatico di flussi HLS/DASH anche per URL senza estensione.
 - Estrazione automatica del flusso quando il canale punta a una pagina web.
 - Visualizzazione della pagina incorporata se non viene trovato un flusso diretto.
@@ -45,13 +45,13 @@ npm run typecheck
 npm run build
 ```
 
-Test end-to-end opzionale (avvia Vite ed Electron e riproduce segmenti HLS e MPEG-TS di prova):
+Test end-to-end opzionale (avvia Vite ed Electron e riproduce un segmento HLS di prova):
 
 ```bash
 npm run smoke
 ```
 
-Il test richiede accesso a `test-streams.mux.dev`. Se il segmento è già stato scaricato, puoi indicarne il percorso con la variabile d'ambiente `IPTV_SMOKE_SEGMENT`. Imposta `IPTV_SMOKE_MPEGTS=1` per includere il test MPEG-TS.
+Il test richiede accesso a `test-streams.mux.dev`. Se il segmento è già stato scaricato, puoi indicarne il percorso con la variabile d'ambiente `IPTV_SMOKE_SEGMENT`.
 
 Build dell'installer Windows:
 

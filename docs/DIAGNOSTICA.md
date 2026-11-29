@@ -4,10 +4,7 @@ Ultimo aggiornamento: 29 novembre 2026.
 
 ## Architettura di riproduzione
 
-- HLS: `hls.js`
-- DASH: `dash.js`
-- DASH con ClearKey: `shaka-player`
-- MPEG-TS: `mpegts.js`
+- HLS, DASH e ClearKey: `shaka-player`
 - Video nativo: elemento `<video>`
 - Pagine web: estrazione del flusso dalla pagina, con fallback nella pagina incorporata
 
