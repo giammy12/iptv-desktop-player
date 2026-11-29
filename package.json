@@ -1,0 +1,84 @@
+{
+  "name": "iptv-desktop-player",
+  "version": "1.5.0",
+  "description": "Player desktop IPTV per liste M3U/M3U8, HLS, DASH, MPEG-TS ed EPG XMLTV",
+  "author": "IPTV Desktop",
+  "license": "MIT",
+  "main": "main.cjs",
+  "desktopName": "IPTV Desktop",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -k -n VITE,ELECTRON \"vite\" \"wait-on tcp:127.0.0.1:5173 && electron .\"",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "smoke": "node scripts/smoke-test.mjs",
+    "build": "npm run typecheck && vite build",
+    "dist:win": "npm run build && electron-builder --win nsis",
+    "dist:linux": "npm run build && electron-builder --linux AppImage deb",
+    "dist": "npm run build && electron-builder --win nsis --linux AppImage deb",
+    "icons": "node scripts/generate-icons.mjs"
+  },
+  "devDependencies": {
+    "@fontsource-variable/inter": "^5.2.8",
+    "@types/node": "^24.10.1",
+    "@types/react": "^19.2.2",
+    "@types/react-dom": "^19.2.2",
+    "@vitejs/plugin-react": "^5.1.1",
+    "concurrently": "^9.2.1",
+    "dashjs": "^5.3.0",
+    "electron": "^39.2.3",
+    "electron-builder": "^26.0.12",
+    "fast-xml-parser": "^5.3.4",
+    "hls.js": "^1.6.15",
+    "lucide-react": "^0.468.0",
+    "mpegts.js": "^1.8.2",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "shaka-player": "^5.3.6",
+    "typescript": "^5.9.3",
+    "vite": "^7.2.2",
+    "vitest": "^4.0.13",
+    "wait-on": "^9.0.3"
+  },
+  "build": {
+    "appId": "app.iptv.desktop.player",
+    "productName": "IPTV Desktop",
+    "directories": {
+      "output": "release",
+      "buildResources": "assets"
+    },
+    "files": [
+      "dist/**/*",
+      "main.cjs",
+      "preload.cjs",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "assets/icon.ico"
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "icon": "assets/icon.png",
+      "category": "AudioVideo",
+      "syncDesktopName": true
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "${productName}-Setup-${version}-${arch}.${ext}"
+    },
+    "artifactName": "${productName}-${version}-${arch}.${ext}"
+  },
+  "allowScripts": {
+    "electron@39.8.10": true,
+    "esbuild@0.28.2": true,
+    "electron-winstaller@5.4.0": true
+  }
+}

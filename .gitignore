@@ -1,0 +1,15 @@
+node_modules/
+dist/
+release/
+.vite/
+coverage/
+*.log
+*.tsbuildinfo
+.env
+.env.*
+.audio-venv/
+.audio-models/
+.audio-*.py
+*.ogg
+.DS_Store
+Thumbs.db
