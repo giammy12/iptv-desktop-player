@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { MediaPlayerClass } from 'dashjs'
-import Hls, { type ErrorData } from 'hls.js'
+import type shaka from 'shaka-player'
 import {
   CircleAlert,
   Globe2,
@@ -35,6 +34,7 @@ interface PlayerProps {
 
 interface QualityLevel {
   index: number
+  width: number
   height: number
   bitrate: number
 }
@@ -56,27 +56,37 @@ interface MpegtsEngine {
   Events: { ERROR: string }
 }
 
-interface ShakaPlayer {
-  attach: (element: HTMLMediaElement) => Promise<void>
-  configure: (config: Record<string, unknown>) => void
-  load: (url: string) => Promise<unknown>
-  destroy: () => Promise<void>
-  addEventListener: (type: string, listener: (event: { detail?: { message?: string; code?: number } }) => void) => void
-}
-
-interface ShakaNamespace {
-  Player: new () => ShakaPlayer
-  polyfill?: { installAll?: () => void }
-}
-
-function shakaErrorMessage(message: string): string {
-  if (/manifest|network|http|403|404|401/i.test(message)) {
-    return 'Shaka non ha potuto scaricare il manifest o la licenza ClearKey. Controlla token, rete e header.'
+type ShakaErrorEvent = Event & {
+  detail?: {
+    category?: number
+    code?: number
+    message?: string
+    data?: unknown
   }
-  if (/key system|drm|clearkey|license|eme/i.test(message)) {
+}
+
+function shakaErrorMessage(error: unknown): string {
+  const detail = error as ShakaErrorEvent['detail']
+  const message = detail?.message || ''
+  if (detail?.category === 1) {
+    return 'Impossibile scaricare il manifest o i segmenti. Controlla URL, connessione, token e header del canale.'
+  }
+  if (detail?.category === 3) {
+    return 'Errore di decodifica del flusso. Il codec potrebbe non essere supportato.'
+  }
+  if (detail?.category === 4) {
+    return 'Il manifest HLS/DASH non è valido, scaduto o non è nel formato dichiarato.'
+  }
+  if (detail?.category === 6 || /key system|drm|clearkey|license|eme/i.test(message)) {
     return 'Il manifest o la licenza non espongono un key system ClearKey compatibile.'
   }
-  return `Riproduzione ClearKey non riuscita${message ? `: ${message}` : ''}.`
+  if (/codec|not supported|unsupported/i.test(message)) {
+    return 'Il codec di questo canale non è supportato dal player.'
+  }
+  if (/manifest|network|http|403|404|401/i.test(message)) {
+    return 'Impossibile caricare il canale. Controlla token, rete e header.'
+  }
+  return `Riproduzione non riuscita${message ? `: ${message}` : ''}.`
 }
 
 const probeCache = new Map<string, ReturnType<typeof window.iptv.probeStream>>()
@@ -87,34 +97,19 @@ function cachedProbe(url: string, options: Parameters<typeof window.iptv.probeSt
   if (cached) return cached
   const request = window.iptv.probeStream(url, options)
   probeCache.set(key, request)
+  void request.then((result) => {
+    if (!result || result.format === 'unknown' || result.format === 'unsupported') probeCache.delete(key)
+  }).catch(() => {
+    probeCache.delete(key)
+  })
   return request
-}
-
-function errorMessage(data: ErrorData): string {
-  if (data.type === Hls.ErrorTypes.MEDIA_ERROR) return 'Errore di decodifica del flusso. Riprova.'
-  if (data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR) return 'Impossibile caricare la playlist HLS. Controlla URL, connessione ed eventuali restrizioni del server.'
-  if (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR) return 'Impossibile scaricare un segmento video. Il server potrebbe aver rifiutato la richiesta.'
-  if (data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT || data.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT) return 'Il server non ha risposto entro il tempo massimo.'
-  return 'Si è verificato un errore durante la riproduzione.'
-}
-
-function dashErrorMessage(message: string): string {
-  if (/manifest|download|network|http|fetch|xhr|403|404/i.test(message)) {
-    return 'Impossibile scaricare il manifest o i segmenti DASH. Il server potrebbe aver bloccato la richiesta.'
-  }
-  if (/codec|media_err_src_not_supported|not supported|unsupported/i.test(message)) {
-    return 'Il codec di questo canale DASH non è supportato dal player.'
-  }
-  return 'Riproduzione DASH non riuscita. Il canale potrebbe essere offline, protetto o non compatibile.'
 }
 
 export function Player({ channel, favorite, programmes, now, onToggleFavorite, onPrevious, onNext }: PlayerProps) {
   const videoRef = useRef<HTMLVideoElement>(null)
   const playerRef = useRef<HTMLDivElement>(null)
   const webviewHostRef = useRef<HTMLDivElement>(null)
-  const hlsRef = useRef<Hls | null>(null)
-  const dashRef = useRef<MediaPlayerClass | null>(null)
-  const shakaRef = useRef<ShakaPlayer | null>(null)
+  const shakaRef = useRef<shaka.Player | null>(null)
   const mpegtsRef = useRef<MpegtsPlayer | null>(null)
   const [playing, setPlaying] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -145,9 +140,7 @@ export function Player({ channel, favorite, programmes, now, onToggleFavorite, o
     const video = videoRef.current
     if (!video || !channel) return
     let disposed = false
-    let hls: Hls | null = null
-    let dashPlayer: MediaPlayerClass | null = null
-    let shakaPlayer: ShakaPlayer | null = null
+    let shakaPlayer: shaka.Player | null = null
     let mpegtsPlayer: MpegtsPlayer | null = null
 
     setPlaying(false)
@@ -160,9 +153,13 @@ export function Player({ channel, favorite, programmes, now, onToggleFavorite, o
     setWebFallbackUrl(null)
     const streamUserAgent = channel.userAgent || forcedUserAgent(channel.url)
     let streamReferrer = channel.referrer
-    const streamHeaders: Record<string, string> = { ...channel.headers }
-    if (streamUserAgent) streamHeaders['User-Agent'] = streamUserAgent
-    if (streamReferrer) streamHeaders.Referer = streamReferrer
+    const streamHeaders: Record<string, string> = {}
+    const setStreamHeader = (name: string, value: string) => {
+      const existing = Object.keys(streamHeaders).find((key) => key.toLowerCase() === name.toLowerCase())
+      if (existing) delete streamHeaders[existing]
+      streamHeaders[name] = value
+    }
+    for (const [name, value] of Object.entries(channel.headers || {})) setStreamHeader(name, value)
 
     const fail = (message: string) => {
       if (disposed) return
@@ -170,102 +167,92 @@ export function Player({ channel, favorite, programmes, now, onToggleFavorite, o
       setError(message)
     }
 
-    const startHls = (url: string) => {
-      if (!Hls.isSupported()) {
-        if (video.canPlayType('application/vnd.apple.mpegurl')) {
-          video.src = url
-          void video.play().catch(() => fail('Impossibile avviare la riproduzione HLS.'))
-          setLoading(false)
-        } else {
-          fail('Questo ambiente non supporta la riproduzione HLS.')
-        }
-        return
-      }
-      hls = new Hls({
-        enableWorker: true,
-        backBufferLength: 90,
-        manifestLoadingMaxRetry: 3,
-        levelLoadingMaxRetry: 3,
-        fragLoadingMaxRetry: 3,
-      })
-      hlsRef.current = hls
-      hls.on(Hls.Events.MEDIA_ATTACHED, () => hls?.loadSource(url))
-      hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
-        if (disposed) return
-        setLevels(data.levels.map((level, index) => ({ index, height: level.height, bitrate: level.bitrate })))
-        setLoading(false)
-        void video.play().catch(() => setPlaying(false))
-      })
-      hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
-        if (!disposed) setCurrentLevel(hls && !hls.autoLevelEnabled ? data.level : -1)
-      })
-      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_event, data) => {
-        if (!disposed) setAudioTracks(data.audioTracks)
-      })
-      hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (!data.fatal || disposed) return
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hls) {
-          hls.recoverMediaError()
-          return
-        }
-        fail(errorMessage(data))
-      })
-      hls.attachMedia(video)
+    const syncAudioTracks = () => {
+      if (disposed || !shakaPlayer) return
+      const tracks = shakaPlayer.getAudioTracks()
+      setAudioTracks(tracks.map((track) => ({
+        name: track.label || track.language || undefined,
+        lang: track.language || undefined,
+      })))
+      const active = tracks.findIndex((track) => track.active)
+      if (active >= 0) setAudioTrack(active)
     }
 
-    const startShaka = async (url: string, clearKeys: Record<string, string>) => {
+    const syncVariantTracks = () => {
+      if (disposed || !shakaPlayer) return
+      const tracks = shakaPlayer.getVariantTracks()
+      const seen = new Set<string>()
+      const nextLevels: QualityLevel[] = []
+      for (const track of tracks) {
+        const width = track.width || 0
+        const height = track.height || 0
+        const bitrate = track.videoBandwidth || track.bandwidth
+        const key = `${width}x${height}:${bitrate}`
+        if (seen.has(key)) continue
+        seen.add(key)
+        nextLevels.push({ index: 0, width, height, bitrate })
+      }
+      nextLevels.sort((a, b) => (a.height - b.height) || (a.bitrate - b.bitrate))
+      nextLevels.forEach((level, index) => { level.index = index })
+      setLevels(nextLevels)
+      if (shakaPlayer.getConfiguration().abr.enabled) {
+        setCurrentLevel(-1)
+      } else {
+        const active = tracks.find((track) => track.active)
+        const activeIndex = active
+          ? nextLevels.findIndex((level) => level.width === (active.width || 0)
+            && level.height === (active.height || 0)
+            && level.bitrate === (active.videoBandwidth || active.bandwidth))
+          : -1
+        setCurrentLevel(activeIndex)
+      }
+      syncAudioTracks()
+    }
+
+    const startShaka = async (url: string, mimeType: string, clearKeys: Record<string, string>) => {
       try {
         const imported = await import('shaka-player')
         if (disposed) return
-        const shaka = ((imported as unknown as { default?: ShakaNamespace }).default || imported) as unknown as ShakaNamespace
-        shaka.polyfill?.installAll?.()
-        const player = new shaka.Player()
+        const shakaModule = (imported.default || imported) as {
+          Player: new () => shaka.Player
+          polyfill?: { installAll?: () => void }
+        }
+        shakaModule.polyfill?.installAll?.()
+        const player = new shakaModule.Player()
         shakaPlayer = player
         shakaRef.current = player
         await player.attach(video)
         if (disposed) return
         player.configure({
-          drm: { clearKeys },
+          ...(Object.keys(clearKeys).length > 0 ? { drm: { clearKeys } } : {}),
         })
         player.addEventListener('error', (event) => {
-          const message = event.detail?.message || ''
-          console.error('Shaka playback error', event.detail)
-          fail(shakaErrorMessage(message))
+          if (disposed) return
+          const detail = (event as ShakaErrorEvent).detail
+          console.error('Shaka playback error', JSON.stringify({
+            category: detail?.category,
+            code: detail?.code,
+            message: detail?.message,
+            data: detail?.data,
+          }))
+          fail(shakaErrorMessage(detail))
         })
-        await player.load(url)
+        const handleTrackChange = () => { syncVariantTracks() }
+        const handleAudioChange = () => { syncAudioTracks() }
+        player.addEventListener('trackschanged', handleTrackChange)
+        player.addEventListener('variantchanged', handleTrackChange)
+        player.addEventListener('adaptation', handleTrackChange)
+        player.addEventListener('abrstatuschanged', handleTrackChange)
+        player.addEventListener('audiotrackschanged', handleAudioChange)
+        player.addEventListener('audiotrackchanged', handleAudioChange)
+        await player.load(url, undefined, mimeType)
         if (disposed) return
+        syncVariantTracks()
         setLoading(false)
         void video.play().catch(() => setPlaying(false))
       } catch (reason) {
-        fail(shakaErrorMessage(reason instanceof Error ? reason.message : 'errore sconosciuto'))
-      }
-    }
-
-    const startDash = async (url: string) => {
-      try {
-        const { MediaPlayer } = await import('dashjs')
-        if (disposed) return
-        const player = MediaPlayer().create()
-        dashPlayer = player
-        dashRef.current = player
-        if (channel.clearKey) {
-          player.setProtectionData({
-            'org.w3.clearkey': { clearkeys: { [channel.clearKey.keyId]: channel.clearKey.key } },
-          })
-        }
-        const handleError = (event: { error?: { message?: string } }) => {
-          fail(dashErrorMessage(event?.error?.message || ''))
-        }
-        player.on(MediaPlayer.events.STREAM_INITIALIZED, () => {
-          if (disposed) return
-          setLoading(false)
-          void video.play().catch(() => setPlaying(false))
-        })
-        player.on(MediaPlayer.events.ERROR, handleError)
-        player.on(MediaPlayer.events.PLAYBACK_ERROR, handleError)
-        player.initialize(video, url, true)
-      } catch (reason) {
-        fail(`Impossibile inizializzare il player DASH: ${reason instanceof Error ? reason.message : 'errore sconosciuto'}`)
+        console.error('Shaka playback error', reason)
+        fail(shakaErrorMessage(reason))
       }
     }
 
@@ -330,17 +317,16 @@ export function Player({ channel, favorite, programmes, now, onToggleFavorite, o
         }
       }
 
+      if (streamUserAgent) setStreamHeader('User-Agent', streamUserAgent)
+      if (streamReferrer) setStreamHeader('Referer', streamReferrer)
       await window.iptv.setStreamHeaders(playbackUrl, streamHeaders)
 
       const clearKeys: Record<string, string> = { ...(channel.clearKeys || {}) }
       if (channel.clearKey) clearKeys[channel.clearKey.keyId] = channel.clearKey.key
 
-      if (format === 'dash' && Object.keys(clearKeys).length > 0) {
-        await startShaka(playbackUrl, clearKeys)
-      } else if (format === 'dash') {
-        await startDash(playbackUrl)
-      } else if (format === 'hls') {
-        startHls(playbackUrl)
+      if (format === 'dash' || format === 'hls') {
+        const mimeType = format === 'dash' ? 'application/dash+xml' : 'application/x-mpegurl'
+        await startShaka(playbackUrl, mimeType, clearKeys)
       } else if (format === 'mpegts') {
         await startMpegts(playbackUrl)
       } else if (format === 'native') {
@@ -354,10 +340,6 @@ export function Player({ channel, favorite, programmes, now, onToggleFavorite, o
 
     return () => {
       disposed = true
-      hls?.destroy()
-      hlsRef.current = null
-      if (dashPlayer) dashPlayer.destroy()
-      dashRef.current = null
       if (shakaPlayer) void shakaPlayer.destroy()
       shakaRef.current = null
       if (mpegtsPlayer) {
@@ -392,13 +374,33 @@ export function Player({ channel, favorite, programmes, now, onToggleFavorite, o
   }, [webFallbackUrl])
 
   const changeQuality = (value: number) => {
+    const player = shakaRef.current
+    if (!player) return
+    if (value < 0) {
+      player.configure({ abr: { enabled: true } })
+      setCurrentLevel(-1)
+      return
+    }
+    const level = levels.find((item) => item.index === value)
+    if (!level) return
+    const activeAudio = player.getAudioTracks().find((track) => track.active)
+    const candidates = player.getVariantTracks().filter((track) => (track.width || 0) === level.width
+      && (track.height || 0) === level.height
+      && (track.videoBandwidth || track.bandwidth) === level.bitrate)
+    const track = candidates.find((item) => item.audioId === activeAudio?.id) || candidates[0]
+    if (!track) return
+    player.configure({ abr: { enabled: false } })
+    player.selectVariantTrack(track, true)
     setCurrentLevel(value)
-    if (hlsRef.current) hlsRef.current.currentLevel = value
   }
 
   const changeAudio = (value: number) => {
+    const player = shakaRef.current
+    if (!player) return
+    const track = player.getAudioTracks()[value]
+    if (!track) return
+    player.selectAudioTrack(track)
     setAudioTrack(value)
-    if (hlsRef.current) hlsRef.current.audioTrack = value
   }
 
   const fullscreen = () => {
