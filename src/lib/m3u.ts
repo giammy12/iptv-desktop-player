@@ -32,30 +32,128 @@ function findMetadataSeparator(value: string): number {
   return -1
 }
 
+function stripQuotes(value: string): string {
+  const trimmed = value.trim()
+  if (trimmed.length >= 2) {
+    const first = trimmed[0]
+    const last = trimmed[trimmed.length - 1]
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) return trimmed.slice(1, -1).trim()
+  }
+  return trimmed
+}
+
+function decodeHeaderValue(value: string, plusAsSpace = false): string {
+  let result = stripQuotes(value)
+  try {
+    if (plusAsSpace) result = result.replace(/\+/g, ' ')
+    if (/%[0-9a-f]{2}/i.test(result)) result = decodeURIComponent(result)
+  } catch {
+    // Mantiene il valore originale se la codifica non è valida.
+  }
+  return result
+}
+
+function setHeader(headers: Attributes, name: string, value: string): void {
+  const headerName = name.trim()
+  const headerValue = value.trim()
+  if (!headerName || /[\r\n]/.test(headerName) || /[\r\n]/.test(headerValue)) return
+  const existing = Object.keys(headers).find((key) => key.toLowerCase() === headerName.toLowerCase())
+  if (existing) delete headers[existing]
+  headers[headerName] = headerValue
+}
+
+function mergeHeaders(target: Attributes, source: Attributes): void {
+  for (const [name, value] of Object.entries(source)) setHeader(target, name, value)
+}
+
 function parseHeaderString(value?: string): Attributes {
   const headers: Attributes = {}
   if (!value) return headers
-  for (const part of value.split('&')) {
-    const separator = part.indexOf('=')
-    if (separator <= 0) continue
-    const name = part.slice(0, separator).trim()
-    let headerValue = part.slice(separator + 1).trim()
+  let input = stripQuotes(value)
+  if (!input.includes('=')) {
     try {
-      headerValue = decodeURIComponent(headerValue.replace(/\+/g, ' '))
+      input = decodeURIComponent(input)
     } catch {
       // Mantiene il valore originale se la codifica non è valida.
     }
-    if (name && !/[\r\n]/.test(headerValue)) headers[name] = headerValue
+  }
+  const parts = input.includes('&') ? input.split('&') : input.split('|')
+  for (const part of parts) {
+    const separator = part.indexOf('=')
+    if (separator <= 0) continue
+    const name = decodeHeaderValue(part.slice(0, separator), true)
+    const headerValue = decodeHeaderValue(part.slice(separator + 1), true)
+    setHeader(headers, name, headerValue)
   }
   return headers
 }
 
-function parseClearKey(value?: string): Record<string, string> {
+function parseExthttp(value?: string): Attributes {
+  const headers: Attributes = {}
+  if (!value) return headers
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(value)
+  } catch {
+    try {
+      parsed = JSON.parse(decodeURIComponent(value))
+    } catch {
+      // Ignora un blocco EXTHTTP malformato.
+      return headers
+    }
+  }
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    for (const [name, headerValue] of Object.entries(parsed)) {
+      if (typeof headerValue === 'string') setHeader(headers, name, headerValue)
+    }
+  }
+  return headers
+}
+
+function normalizeClearKey(value: string): string | undefined {
+  const normalized = stripQuotes(value).replace(/^0x/i, '').replace(/-/g, '').toLowerCase()
+  return /^[a-f0-9]{32}$/.test(normalized) ? normalized : undefined
+}
+
+function parseClearKey(value?: string): { keys: Record<string, string>; headers: Attributes } {
   const keys: Record<string, string> = {}
-  if (!value) return keys
-  const matches = value.matchAll(/([a-f0-9]{32})\s*:\s*([a-f0-9]{32})/gi)
-  for (const match of matches) keys[match[1].toLowerCase()] = match[2].toLowerCase()
-  return keys
+  const result = { keys, headers: {} as Attributes }
+  if (!value) return result
+  let input = value.trim()
+  try {
+    if (/%[0-9a-f]{2}/i.test(input)) input = decodeURIComponent(input)
+  } catch {
+    // Mantiene il valore originale se la codifica non è valida.
+  }
+  const pipeIndex = input.indexOf('|')
+  if (pipeIndex >= 0) {
+    result.headers = parseHeaderString(input.slice(pipeIndex + 1))
+    input = input.slice(0, pipeIndex)
+  }
+  input = stripQuotes(input).replace(/\\"/g, '"')
+  const jsonStart = input.indexOf('{')
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(input.slice(jsonStart))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [keyId, key] of Object.entries(parsed)) {
+          if (typeof key !== 'string') continue
+          const normalizedId = normalizeClearKey(keyId)
+          const normalizedKey = normalizeClearKey(key)
+          if (normalizedId && normalizedKey) keys[normalizedId] = normalizedKey
+        }
+      }
+    } catch {
+      // Fallback sulla lettura delle coppie keyId:key.
+    }
+  }
+  const matches = input.matchAll(/["']?((?:0x)?[a-f0-9][a-f0-9-]{30,})["']?\s*:\s*["']?((?:0x)?[a-f0-9][a-f0-9-]{30,})["']?/gi)
+  for (const match of matches) {
+    const keyId = normalizeClearKey(match[1])
+    const key = normalizeClearKey(match[2])
+    if (keyId && key) keys[keyId] = key
+  }
+  return result
 }
 
 function resolveStreamUrl(value: string, baseUrl?: string): { url: string; attributes: Attributes } {
@@ -66,7 +164,9 @@ function resolveStreamUrl(value: string, baseUrl?: string): { url: string; attri
   if (pipeIndex >= 0) {
     for (const part of value.slice(pipeIndex + 1).split('|')) {
       const separator = part.indexOf('=')
-      if (separator > 0) attributes[part.slice(0, separator).trim().toLowerCase()] = part.slice(separator + 1).trim()
+      if (separator <= 0) continue
+      const name = decodeHeaderValue(part.slice(0, separator), true)
+      if (name) attributes[name.toLowerCase()] = decodeHeaderValue(part.slice(separator + 1), true)
     }
   }
   return { url, attributes }
@@ -74,7 +174,9 @@ function resolveStreamUrl(value: string, baseUrl?: string): { url: string; attri
 
 export function parseM3u(content: string, playlistId: string, baseUrl?: string): Channel[] {
   const text = content.replace(/^\uFEFF/, '')
-  if (!/^#EXTM3U/im.test(text)) throw new Error('Il file non è una playlist M3U valida')
+  if (!/^[ \t]*#EXTM3U/im.test(text) && !/^[ \t]*#EXTINF:/im.test(text)) {
+    throw new Error('Il file non è una playlist M3U valida')
+  }
   const lines = text.split(/\r?\n/)
   const channels: Channel[] = []
   let pending: {
@@ -83,36 +185,34 @@ export function parseM3u(content: string, playlistId: string, baseUrl?: string):
     attributes: Attributes
     options: Attributes
   } | null = null
+  let leadingOptions: Attributes = {}
 
   const pushPending = () => {
     if (!pending?.url) return
     const resolved = resolveStreamUrl(pending.url, baseUrl)
     const options = { ...pending.options, ...resolved.attributes }
+    const licenseType = stripQuotes(String(options['kodi.inputstream.adaptive.license_type'] || '')).toLowerCase()
+    const license = licenseType === 'clearkey' || licenseType === 'org.w3.clearkey'
+      ? parseClearKey(options['kodi.inputstream.adaptive.license_key'])
+      : { keys: {} as Record<string, string>, headers: {} as Attributes }
+
     const headers: Attributes = {}
-    if (options.exthttp) {
-      try {
-        const parsed = JSON.parse(options.exthttp)
-        if (parsed && typeof parsed === 'object') {
-          for (const [header, headerValue] of Object.entries(parsed)) {
-            if (typeof headerValue === 'string' && !/[\r\n]/.test(headerValue)) headers[header] = headerValue
-          }
-        }
-      } catch {
-        // Ignora un blocco EXTHTTP malformato.
-      }
-    }
-    Object.assign(headers, {
-      ...parseHeaderString(options['kodi.inputstream.adaptive.stream_headers']),
-      ...parseHeaderString(options['kodi.inputstream.adaptive.manifest_headers']),
-    })
+    mergeHeaders(headers, parseExthttp(options.exthttp))
+    const vlcHeaders: Attributes = {}
+    if (options['http-user-agent']) setHeader(vlcHeaders, 'User-Agent', decodeHeaderValue(options['http-user-agent']))
+    const vlcReferrer = options['http-referrer'] || options['http-referer']
+    if (vlcReferrer) setHeader(vlcHeaders, 'Referer', decodeHeaderValue(vlcReferrer))
+    if (options['http-origin']) setHeader(vlcHeaders, 'Origin', decodeHeaderValue(options['http-origin']))
+    if (options['http-cookie']) setHeader(vlcHeaders, 'Cookie', decodeHeaderValue(options['http-cookie']))
+    mergeHeaders(headers, vlcHeaders)
+    mergeHeaders(headers, license.headers)
+    mergeHeaders(headers, parseHeaderString(options['kodi.inputstream.adaptive.manifest_headers']))
+    mergeHeaders(headers, parseHeaderString(options['kodi.inputstream.adaptive.stream_headers']))
     for (const [name, headerValue] of Object.entries(resolved.attributes)) {
-      if (['user-agent', 'referer', 'referrer', 'origin', 'cookie', 'authorization'].includes(name.toLowerCase())) {
-        headers[name] = headerValue
-      }
+      setHeader(headers, name, headerValue)
     }
-    if (options['http-origin']) headers.Origin = options['http-origin']
     const headerValue = (name: string) => Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1]
-    const declaredType = (options['kodi.inputstream.adaptive.file_type'] || options['kodi.inputstream.adaptive.manifest_type'] || '').toLowerCase()
+    const declaredType = stripQuotes(String(options['kodi.inputstream.adaptive.file_type'] || options['kodi.inputstream.adaptive.manifest_type'] || '')).toLowerCase()
     const manifestType = ['mpd', 'dash'].includes(declaredType)
       ? 'dash'
       : ['m3u8', 'hls'].includes(declaredType)
@@ -122,11 +222,7 @@ export function parseM3u(content: string, playlistId: string, baseUrl?: string):
           : ['mp4', 'webm'].includes(declaredType)
             ? 'native'
             : undefined
-    const licenseType = options['kodi.inputstream.adaptive.license_type']?.toLowerCase()
-    const parsedClearKey = licenseType === 'clearkey' || licenseType === 'org.w3.clearkey'
-      ? parseClearKey(options['kodi.inputstream.adaptive.license_key'])
-      : {}
-    const firstClearKey = Object.entries(parsedClearKey)[0]
+    const firstClearKey = Object.entries(license.keys)[0]
     const tvgId = pending.attributes['tvg-id']?.trim() || undefined
     let fallbackName = 'Canale senza nome'
     try {
@@ -157,12 +253,12 @@ export function parseM3u(content: string, playlistId: string, baseUrl?: string):
       group,
       tvgId,
       tvgName: pending.attributes['tvg-name']?.trim() || undefined,
-      userAgent: options['http-user-agent'] || options['user-agent'] || headerValue('user-agent') || forcedUserAgent,
-      referrer: options['http-referrer'] || options['referer'] || options['referrer'] || headerValue('referer'),
+      userAgent: headerValue('user-agent') || forcedUserAgent,
+      referrer: headerValue('referer') || headerValue('referrer'),
       headers: Object.keys(headers).length > 0 ? headers : undefined,
       manifestType,
       clearKey: firstClearKey ? { keyId: firstClearKey[0], key: firstClearKey[1] } : undefined,
-      clearKeys: Object.keys(parsedClearKey).length > 0 ? parsedClearKey : undefined,
+      clearKeys: Object.keys(license.keys).length > 0 ? license.keys : undefined,
       position: channels.length,
     })
     pending = null
@@ -176,21 +272,37 @@ export function parseM3u(content: string, playlistId: string, baseUrl?: string):
       const separator = findMetadataSeparator(line)
       const metadata = separator >= 0 ? line.slice(0, separator) : line
       const name = separator >= 0 ? line.slice(separator + 1).trim() : ''
-      pending = { name, attributes: parseAttributes(metadata), options: {} }
+      pending = { name, attributes: parseAttributes(metadata), options: { ...leadingOptions } }
+      leadingOptions = {}
     } else if (line.toUpperCase().startsWith('#EXTGRP:') && pending) {
       pending.attributes['group-title'] = line.slice(8).trim()
-    } else if (line.toUpperCase().startsWith('#EXTVLCOPT:') && pending) {
+    } else if (line.toUpperCase().startsWith('#EXTVLCOPT:')) {
       const option = line.slice(11)
       const separator = option.indexOf('=')
-      if (separator > 0) pending.options[option.slice(0, separator).trim().toLowerCase()] = option.slice(separator + 1).trim()
-    } else if (line.toUpperCase().startsWith('#KODIPROP:') && pending) {
+      if (separator > 0) {
+        const key = option.slice(0, separator).trim().toLowerCase()
+        const value = option.slice(separator + 1).trim()
+        if (pending) pending.options[key] = value
+        else leadingOptions[key] = value
+      }
+    } else if (line.toUpperCase().startsWith('#KODIPROP:')) {
       const option = line.slice(10)
       const separator = option.indexOf('=')
-      if (separator > 0) pending.options[`kodi.${option.slice(0, separator).trim()}`] = option.slice(separator + 1).trim()
-    } else if (line.toUpperCase().startsWith('#EXTHTTP:') && pending) {
-      pending.options.exthttp = line.slice(9).trim()
+      if (separator > 0) {
+        const key = `kodi.${option.slice(0, separator).trim().toLowerCase()}`
+        const value = option.slice(separator + 1).trim()
+        if (pending) pending.options[key] = value
+        else leadingOptions[key] = value
+      }
+    } else if (line.toUpperCase().startsWith('#EXTHTTP:')) {
+      const value = line.slice(9).trim()
+      if (pending) pending.options.exthttp = value
+      else leadingOptions.exthttp = value
     } else if (!line.startsWith('#')) {
-      if (!pending) pending = { name: '', attributes: {}, options: {} }
+      if (!pending) {
+        pending = { name: '', attributes: {}, options: { ...leadingOptions } }
+        leadingOptions = {}
+      }
       pending.url = line
       pushPending()
     }

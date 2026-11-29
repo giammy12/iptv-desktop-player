@@ -7,12 +7,12 @@ App desktop per Windows e Linux che riproduce liste IPTV in formato **M3U/M3U8**
 - Import di playlist da URL HTTP/HTTPS o da file locale `.m3u` / `.m3u8`.
 - Aggiornamento delle playlist remote.
 - Lettura di `tvg-id`, `tvg-name`, `tvg-logo`, `group-title` e opzioni VLC `http-user-agent` / `http-referrer`.
-- Supporto a header personalizzati tramite `#EXTVLCOPT`, `#EXTHTTP`, `#KODIPROP stream_headers` e parametri dopo `|` nell’URL.
+- Supporto a header personalizzati tramite `#EXTVLCOPT`, `#EXTHTTP`, `#KODIPROP inputstream.adaptive.stream_headers` / `manifest_headers` e parametri dopo `|` nell’URL. Gli header `inputstream.adaptive` hanno precedenza sugli altri formati.
 - Tipo di player dichiarato dalla lista tramite `#KODIPROP manifest_type` / `file_type` per ogni canale.
-- Supporto alle chiavi ClearKey estratte direttamente da `#KODIPROP license_type=clearkey` e `license_key`, incluse più coppie `keyId:key`.
-- Motore Shaka Player dedicato ai canali DASH con ClearKey.
-- Player HLS, MPEG-DASH, MPEG-TS e Shaka ClearKey con play/pausa, volume, schermo intero, canale precedente/successivo, qualità e tracce audio.
-- Riconoscimento automatico di flussi HLS/DASH anche per URL senza estensione.
+- Supporto alle chiavi ClearKey estratte direttamente da `#KODIPROP license_type=clearkey` e `license_key`, incluse più coppie `keyId:key` e oggetti JSON con più chiavi.
+- Player Shaka per HLS, MPEG-DASH e canali DASH/HLS con ClearKey, più `mpegts.js` per i flussi MPEG-TS continui.
+- Play/pausa, volume, schermo intero, canale precedente/successivo, qualità e tracce audio.
+- Riconoscimento automatico di flussi HLS/DASH anche per URL senza estensione, seguendo i redirect e il `Content-Type` della risposta.
 - Estrazione automatica del flusso quando il canale punta a una pagina web.
 - Visualizzazione della pagina incorporata se non viene trovato un flusso diretto.
 - Ricerca per nome canale, gruppo o `tvg-id`.
@@ -25,10 +25,20 @@ App desktop per Windows e Linux che riproduce liste IPTV in formato **M3U/M3U8**
 
 ## Requisiti
 
-- Node.js 22 o successivo
+- Node.js 22 o successivo (la versione consigliata è in `.nvmrc`)
 - npm 10 o successivo
 
 ## Avvio in sviluppo
+
+Con nvm:
+
+```bash
+nvm use
+npm ci
+npm run dev
+```
+
+In alternativa, con una versione di Node.js 22 o successiva già installata:
 
 ```bash
 npm install
@@ -37,10 +47,21 @@ npm run dev
 
 Vite avvia l'interfaccia su `http://127.0.0.1:5173`; Electron si apre automaticamente.
 
+## Debug del traffico HTTP con HTTP Toolkit
+
+Avvia HTTP Toolkit, controlla la porta del proxy nella pagina **Intercept** (normalmente `8000`) e avvia l'app con:
+
+```bash
+IPTV_DEV_PROXY=http://127.0.0.1:8000 npm run dev
+```
+
+Tutto il traffico HTTP/HTTPS dell'app (renderer, Shaka e processo principale) viene inviato al proxy di HTTP Toolkit. In questa modalità l'app ignora gli errori di certificato, necessari per il MITM locale: usala solo con un proxy fidato e non in produzione.
+
 ## Verifica e build
 
 ```bash
-npm test
+npm test          # test dei parser e degli helper, una tantum
+npm run test:watch
 npm run typecheck
 npm run build
 ```
@@ -51,7 +72,7 @@ Test end-to-end opzionale (avvia Vite ed Electron e riproduce segmenti HLS e MPE
 npm run smoke
 ```
 
-Il test richiede accesso a `test-streams.mux.dev`. Se il segmento è già stato scaricato, puoi indicarne il percorso con la variabile d'ambiente `IPTV_SMOKE_SEGMENT`. Imposta `IPTV_SMOKE_MPEGTS=1` per includere il test MPEG-TS.
+Il test richiede accesso a `test-streams.mux.dev`. Se il segmento è già stato scaricato, puoi indicarne il percorso con la variabile d'ambiente `IPTV_SMOKE_SEGMENT`. Imposta `IPTV_SMOKE_MPEGTS=1` per includere il test MPEG-TS e `IPTV_SMOKE_DASH_URL` con un manifest `.mpd` per il test DASH; con `IPTV_SMOKE_CLEARKEY=<keyId>:<key>` viene aggiunta la decifratura ClearKey al test DASH. Se Vite è già in esecuzione sulla porta 5173, usa `IPTV_SMOKE_PORT=5174`; per testare un eseguibile già impacchettato usa `IPTV_SMOKE_PACKAGED=/percorso/eseguibile`.
 
 Build dell'installer Windows:
 
@@ -98,6 +119,8 @@ https://esempio.it/rai1.m3u8
 ## Note tecniche
 
 - I flussi HTTP/HTTPS vengono caricati direttamente da Chromium, con header personalizzati applicati dal processo principale di Electron.
+- Il `Referer` automatico del renderer (ad esempio `http://127.0.0.1:5173/`) viene rimosso: ai flussi viene inviato solo il `Referer` dichiarato nella playlist.
+- Gli header del canale (`User-Agent`, `Host`, `Cookie`, `Referer` e header personalizzati) vengono propagati anche agli host raggiunti tramite redirect HTTP.
 - Le risorse remote vengono recuperate solo quando aggiungi o aggiorni una sorgente.
 - Non sono presenti analisi, pubblicità o servizi di tracciamento.
 - I file XMLTV compressi `.gz` non sono supportati in questa versione.

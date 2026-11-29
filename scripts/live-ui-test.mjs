@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { mkdtemp, mkdir, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -9,9 +9,14 @@ const require = createRequire(import.meta.url)
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const electronBinary = require('electron')
 const packagedExecutable = process.env.IPTV_LIVE_PACKAGED
-const dataFile = process.env.IPTV_DATA_FILE || path.join(process.env.APPDATA, 'iptv-desktop-player', 'iptv-desktop-data.json')
+const configRoot = process.platform === 'win32'
+  ? path.join(process.env.APPDATA || path.join(homedir(), 'AppData', 'Roaming'))
+  : path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), '.config'))
+const dataFile = process.env.IPTV_DATA_FILE || path.join(configRoot, 'iptv-desktop-player', 'iptv-desktop-data.json')
 const profile = await mkdtemp(path.join(tmpdir(), 'iptv-live-ui-'))
 const debugPort = 9341
+const devPort = Number(process.env.IPTV_LIVE_PORT || 5173)
+const devUrl = `http://127.0.0.1:${devPort}`
 const children = []
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -27,10 +32,10 @@ async function waitFor(check, label, timeout = 30_000) {
   throw new Error(`Timeout: ${label}`)
 }
 
-function start(command, args, label) {
+function start(command, args, label, extraEnv = {}) {
   const child = spawn(command, args, {
     cwd: root,
-    env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: 'true' },
+    env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: 'true', ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   children.push(child)
@@ -117,16 +122,16 @@ try {
 
   await mkdir(profile, { recursive: true })
   if (!packagedExecutable) {
-    start(process.execPath, [path.join(root, 'node_modules', 'vite', 'bin', 'vite.js'), '--host', '127.0.0.1', '--port', '5173', '--strictPort'], 'Vite')
-    await waitFor(async () => (await fetch('http://127.0.0.1:5173')).ok, 'avvio Vite')
+    start(process.execPath, [path.join(root, 'node_modules', 'vite', 'bin', 'vite.js'), '--host', '127.0.0.1', '--port', String(devPort), '--strictPort'], 'Vite')
+    await waitFor(async () => (await fetch(devUrl)).ok, 'avvio Vite')
   }
   const launchArgs = packagedExecutable
     ? [`--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`]
     : ['.', `--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`]
-  start(packagedExecutable || electronBinary, launchArgs, 'Electron')
+  start(packagedExecutable || electronBinary, launchArgs, 'Electron', packagedExecutable ? {} : { VITE_DEV_SERVER_URL: devUrl })
   const target = await waitFor(async () => {
     const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json()
-    return targets.find((item) => item.type === 'page' && (packagedExecutable || item.url.includes('127.0.0.1:5173')))
+    return targets.find((item) => item.type === 'page' && (packagedExecutable || item.url.includes(devUrl)))
   }, 'apertura Electron')
   const socket = new WebSocket(target.webSocketDebuggerUrl)
   await new Promise((resolve, reject) => {
