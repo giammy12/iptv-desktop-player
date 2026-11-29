@@ -13,10 +13,16 @@ const packagedExecutable = process.env.IPTV_SMOKE_PACKAGED
 const temporary = await mkdtemp(path.join(tmpdir(), 'iptv-desktop-smoke-'))
 const profile = path.join(temporary, 'profile')
 const debugPort = 9337
+const devPort = Number(process.env.IPTV_SMOKE_PORT || 5173)
+const devUrl = `http://127.0.0.1:${devPort}`
 const children = []
 let mediaServer
+let redirectServer
+let redirectPort = 0
 const browserErrors = []
+const browserWarnings = []
 const requests = []
+const redirectTargetRequests = []
 const processLogs = new Map()
 let cdp
 
@@ -37,10 +43,10 @@ async function waitFor(check, label, timeout = 30_000) {
   throw new Error(`Timeout: ${label}${lastError ? ` (${lastError.message})` : ''}`)
 }
 
-function start(command, args, label) {
+function start(command, args, label, extraEnv = {}) {
   const child = spawn(command, args, {
     cwd: root,
-    env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: 'true' },
+    env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: 'true', ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   children.push(child)
@@ -72,8 +78,10 @@ class Devtools {
         if (message.method === 'Runtime.exceptionThrown') {
           browserErrors.push(message.params.exceptionDetails.text || 'Renderer exception')
         }
-        if (message.method === 'Runtime.consoleAPICalled' && message.params.type === 'error') {
-          browserErrors.push(message.params.args.map((argument) => argument.value || argument.description || 'Console error').join(' '))
+        if (message.method === 'Runtime.consoleAPICalled') {
+          const text = message.params.args.map((argument) => argument.value || argument.description || '').join(' ')
+          if (message.params.type === 'error') browserErrors.push(text || 'Console error')
+          else if (message.params.type === 'warning') browserWarnings.push(text || 'Console warning')
         }
       }
     })
@@ -109,7 +117,7 @@ try {
 
   mediaServer = createServer((request, response) => {
     const pathname = new URL(request.url, 'http://localhost').pathname
-    requests.push({ pathname, userAgent: request.headers['user-agent'], referer: request.headers.referer })
+    requests.push({ pathname, userAgent: request.headers['user-agent'], referer: request.headers.referer, host: request.headers.host })
     if (request.method === 'OPTIONS') {
       response.writeHead(204, {
         'Access-Control-Allow-Origin': '*',
@@ -125,16 +133,47 @@ try {
       response.end('#EXTM3U\n#EXTINF:-1 group-title="Test",Canale nella lista\nhttp://127.0.0.1/live.ts\n')
       return
     }
-    if (request.headers['user-agent'] !== 'SmokeAgent/1.0' || request.headers.referer !== 'https://smoke.example/' || request.headers['x-smoke-header'] !== 'ok') {
+    if (pathname === '/relinker/no-extension') {
+      response.writeHead(302, { Location: '/hls/manifest' })
+      response.end()
+      return
+    }
+    if (pathname === '/live.ts') {
+      if (request.headers['x-ts-header'] !== 'ok') {
+        response.writeHead(403).end('Header MPEG-TS mancante')
+        return
+      }
+      response.writeHead(200, { 'Content-Type': 'video/mp2t', 'Cache-Control': 'no-cache', 'Access-Control-Allow-Origin': '*' })
+      response.write(segment)
+      const timer = setInterval(() => {
+        if (!response.destroyed) response.write(segment)
+      }, 1000)
+      response.on('close', () => clearInterval(timer))
+      return
+    }
+    const requiresReferrer = pathname !== '/hls/manifest' && pathname !== '/redirect-segment.ts'
+    if (request.headers['user-agent'] !== 'SmokeAgent/1.0'
+      || request.headers['x-smoke-header'] !== 'ok'
+      || (requiresReferrer && request.headers.referer !== 'https://smoke.example/')) {
       response.writeHead(403).end('Header personalizzati mancanti')
       return
     }
-    if (pathname === '/nested/media.m3u8') {
-      response.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' })
-      response.end('#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:10.000,\n/segment.ts\n#EXT-X-ENDLIST\n')
+    if (pathname === '/redirect-playback.m3u8') {
+      response.writeHead(302, { Location: `http://127.0.0.1:${redirectPort}/redirect-target.m3u8` })
+      response.end()
       return
     }
-    if (pathname === '/segment.ts') {
+    if (pathname === '/nested/media.m3u8' || pathname === '/hls/manifest') {
+      if (pathname === '/hls/manifest' && request.headers.cookie !== 'smoke=ok') {
+        response.writeHead(403).end('Cookie mancante')
+        return
+      }
+      const segmentPath = pathname === '/hls/manifest' ? '/redirect-segment.ts' : '/segment.ts'
+      response.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' })
+      response.end(`#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:10.000,\n${segmentPath}\n#EXT-X-ENDLIST\n`)
+      return
+    }
+    if (pathname === '/segment.ts' || pathname === '/redirect-segment.ts') {
       const range = request.headers.range?.match(/bytes=(\d+)-(\d*)/)
       if (range) {
         const start = Number(range[1])
@@ -157,18 +196,52 @@ try {
   await new Promise((resolve) => mediaServer.listen(0, '127.0.0.1', resolve))
   const mediaPort = mediaServer.address().port
 
+  redirectServer = createServer((request, response) => {
+    const pathname = new URL(request.url, 'http://localhost').pathname
+    redirectTargetRequests.push({
+      pathname,
+      host: request.headers.host,
+      userAgent: request.headers['user-agent'],
+      referer: request.headers.referer,
+      cookie: request.headers.cookie,
+      smokeHeader: request.headers['x-smoke-header'],
+    })
+    const headersOk = request.headers['user-agent'] === 'SmokeAgent/1.0'
+      && request.headers.referer === 'https://smoke.example/'
+      && request.headers.cookie === 'smoke=ok'
+      && request.headers['x-smoke-header'] === 'ok'
+      && request.headers.host === 'redirect.example'
+    if (!headersOk) {
+      response.writeHead(403).end('Header mancanti dopo il redirect')
+      return
+    }
+    if (pathname === '/redirect-target.m3u8') {
+      response.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' })
+      response.end('#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:10.000,\n/redirect-target.ts\n#EXT-X-ENDLIST\n')
+      return
+    }
+    if (pathname === '/redirect-target.ts') {
+      response.writeHead(200, { 'Content-Type': 'video/mp2t', 'Content-Length': segment.length })
+      response.end(segment)
+      return
+    }
+    response.writeHead(404).end()
+  })
+  await new Promise((resolve) => redirectServer.listen(0, '127.0.0.1', resolve))
+  redirectPort = redirectServer.address().port
+
   if (!packagedExecutable) {
-    start(process.execPath, [path.join(root, 'node_modules', 'vite', 'bin', 'vite.js'), '--host', '127.0.0.1', '--port', '5173', '--strictPort'], 'Vite')
-    await waitFor(async () => (await fetch('http://127.0.0.1:5173')).ok, 'avvio di Vite')
+    start(process.execPath, [path.join(root, 'node_modules', 'vite', 'bin', 'vite.js'), '--host', '127.0.0.1', '--port', String(devPort), '--strictPort'], 'Vite')
+    await waitFor(async () => (await fetch(devUrl)).ok, 'avvio di Vite')
   }
 
   const electronArgs = packagedExecutable
     ? [`--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`]
     : ['.', `--remote-debugging-port=${debugPort}`, `--user-data-dir=${profile}`]
-  start(packagedExecutable || electronBinary, electronArgs, 'Electron')
+  start(packagedExecutable || electronBinary, electronArgs, 'Electron', packagedExecutable ? {} : { VITE_DEV_SERVER_URL: devUrl })
   const target = await waitFor(async () => {
     const targets = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json()
-    return targets.find((item) => item.type === 'page' && (packagedExecutable || item.url.includes('127.0.0.1:5173')))
+    return targets.find((item) => item.type === 'page' && (packagedExecutable || item.url.includes(devUrl)))
   }, 'apertura di Electron')
   const socket = new WebSocket(target.webSocketDebuggerUrl)
   await new Promise((resolve, reject) => {
@@ -215,6 +288,99 @@ try {
   if (validRequests.length < 2) throw new Error(`Richiese HLS insufficienti: ${JSON.stringify(requests)}`)
   if (!result.favorite || !result.apiAvailable || result.videoWidth <= 0) throw new Error(`Verifica UI fallita: ${JSON.stringify(result)}`)
 
+  const redirectData = {
+    ...data,
+    playlists: [{ id: 'redirect-list', name: 'Redirect HLS smoke test', type: 'url', url: `http://127.0.0.1:${mediaPort}/relinker/no-extension`, channelCount: 1 }],
+    channels: [{
+      id: 'redirect-channel', playlistId: 'redirect-list', name: 'Canale senza estensione',
+      url: `http://127.0.0.1:${mediaPort}/relinker/no-extension`, group: 'Test', position: 0,
+      userAgent: 'SmokeAgent/1.0',
+      headers: { 'X-Smoke-Header': 'ok', Host: 'redirect.example', Cookie: 'smoke=ok' },
+    }],
+    favorites: [],
+  }
+  await cdp.evaluate(`window.iptv.saveData(${JSON.stringify(redirectData)})`)
+  await cdp.send('Page.reload', { ignoreCache: true })
+  await waitFor(() => cdp.evaluate("document.querySelector('.player-channel h1')?.textContent === 'Canale senza estensione'"), 'caricamento canale senza estensione')
+  await waitFor(() => cdp.evaluate("document.querySelector('video')?.readyState >= 2 && document.querySelector('video')?.currentTime > 0"), 'riproduzione HLS da redirect', 30_000)
+  const redirectResult = await cdp.evaluate(`({
+    title: document.querySelector('.player-channel h1')?.textContent,
+    readyState: document.querySelector('video')?.readyState,
+    currentTime: document.querySelector('video')?.currentTime,
+    videoWidth: document.querySelector('video')?.videoWidth,
+    videoHeight: document.querySelector('video')?.videoHeight,
+    error: document.querySelector('.video-error p')?.textContent,
+  })`)
+  if (!redirectResult.videoWidth || redirectResult.error) throw new Error(`Riproduzione HLS da redirect fallita: ${JSON.stringify(redirectResult)}`)
+  const redirectRequests = requests.filter((request) => request.host === 'redirect.example')
+  if (redirectRequests.length < 2) throw new Error(`Header Host non applicato alle richieste HLS: ${JSON.stringify(requests)}`)
+  if (redirectRequests.some((request) => request.referer)) throw new Error(`Referer locale non rimosso: ${JSON.stringify(redirectRequests)}`)
+
+  const playbackRedirectData = {
+    ...data,
+    playlists: [{ id: 'playback-redirect-list', name: 'Playback redirect smoke test', type: 'url', url: `http://127.0.0.1:${mediaPort}/redirect-playback.m3u8`, channelCount: 1 }],
+    channels: [{
+      id: 'playback-redirect-channel', playlistId: 'playback-redirect-list', name: 'Canale redirect in playback',
+      url: `http://127.0.0.1:${mediaPort}/redirect-playback.m3u8`, group: 'Test', position: 0,
+      userAgent: 'SmokeAgent/1.0', referrer: 'https://smoke.example/',
+      headers: { 'X-Smoke-Header': 'ok', Host: 'redirect.example', Cookie: 'smoke=ok' },
+    }],
+    favorites: [],
+  }
+  await cdp.evaluate(`window.iptv.saveData(${JSON.stringify(playbackRedirectData)})`)
+  await cdp.send('Page.reload', { ignoreCache: true })
+  await waitFor(() => cdp.evaluate("document.querySelector('.player-channel h1')?.textContent === 'Canale redirect in playback'"), 'caricamento redirect in playback')
+  await waitFor(() => cdp.evaluate("document.querySelector('video')?.readyState >= 2 && document.querySelector('video')?.currentTime > 0"), 'riproduzione con redirect', 30_000)
+  const playbackRedirectResult = await cdp.evaluate(`({
+    title: document.querySelector('.player-channel h1')?.textContent,
+    readyState: document.querySelector('video')?.readyState,
+    currentTime: document.querySelector('video')?.currentTime,
+    videoWidth: document.querySelector('video')?.videoWidth,
+    videoHeight: document.querySelector('video')?.videoHeight,
+    error: document.querySelector('.video-error p')?.textContent,
+  })`)
+  if (!playbackRedirectResult.videoWidth || playbackRedirectResult.error) {
+    throw new Error(`Riproduzione con redirect fallita: ${JSON.stringify(playbackRedirectResult)}`)
+  }
+  if (redirectTargetRequests.length < 2) {
+    throw new Error(`Richieste al server di redirect insufficienti: ${JSON.stringify(redirectTargetRequests)}`)
+  }
+  const redirectManifest = redirectTargetRequests.find((request) => request.pathname === '/redirect-target.m3u8')
+  if (!redirectManifest
+    || redirectManifest.userAgent !== 'SmokeAgent/1.0'
+    || redirectManifest.referer !== 'https://smoke.example/'
+    || redirectManifest.cookie !== 'smoke=ok'
+    || redirectManifest.smokeHeader !== 'ok'
+    || redirectManifest.host !== 'redirect.example') {
+    throw new Error(`Header non propagati al redirect: ${JSON.stringify(redirectTargetRequests)}`)
+  }
+
+  let mpegtsResult = null
+  if (process.env.IPTV_SMOKE_MPEGTS === '1') {
+    const mpegtsData = {
+      ...data,
+      playlists: [{ id: 'ts-list', name: 'MPEG-TS smoke test', type: 'url', url: `http://127.0.0.1:${mediaPort}/live.ts`, channelCount: 1 }],
+      channels: [{
+        id: 'ts-channel', playlistId: 'ts-list', name: 'Canale MPEG-TS',
+        url: `http://127.0.0.1:${mediaPort}/live.ts`, group: 'Test', position: 0,
+        headers: { 'X-Ts-Header': 'ok' },
+      }],
+      favorites: [],
+    }
+    await cdp.evaluate(`window.iptv.saveData(${JSON.stringify(mpegtsData)})`)
+    await cdp.send('Page.reload', { ignoreCache: true })
+    await waitFor(() => cdp.evaluate("document.querySelector('.player-channel h1')?.textContent === 'Canale MPEG-TS'"), 'caricamento canale MPEG-TS')
+    await waitFor(() => cdp.evaluate("document.querySelector('video')?.readyState >= 2 && document.querySelector('video')?.currentTime > 0"), 'riproduzione MPEG-TS', 30_000)
+    mpegtsResult = await cdp.evaluate(`({
+      readyState: document.querySelector('video')?.readyState,
+      currentTime: document.querySelector('video')?.currentTime,
+      videoWidth: document.querySelector('video')?.videoWidth,
+      videoHeight: document.querySelector('video')?.videoHeight,
+      error: document.querySelector('.video-error p')?.textContent,
+    })`)
+    if (!mpegtsResult.videoWidth || mpegtsResult.error) throw new Error(`Riproduzione MPEG-TS fallita: ${JSON.stringify(mpegtsResult)}`)
+  }
+
   let dashResult = null
   if (process.env.IPTV_SMOKE_DASH_URL) {
     const dashData = {
@@ -225,6 +391,10 @@ try {
         url: process.env.IPTV_SMOKE_DASH_URL, group: 'Test', position: 0,
       }],
       favorites: [],
+    }
+    const clearKey = process.env.IPTV_SMOKE_CLEARKEY?.split(':')
+    if (clearKey?.[0] && clearKey[1]) {
+      dashData.channels[0].clearKeys = { [clearKey[0].trim()]: clearKey[1].trim() }
     }
     await cdp.evaluate(`window.iptv.saveData(${JSON.stringify(dashData)})`)
     await cdp.send('Page.reload', { ignoreCache: true })
@@ -269,7 +439,7 @@ try {
   if (browserErrors.length > 0) throw new Error(`Errori nel renderer: ${browserErrors.join(' | ')}`)
 
   console.log('Smoke test superato')
-  console.log(JSON.stringify({ ...result, dash: dashResult, web: webResult, requests: validRequests }, null, 2))
+  console.log(JSON.stringify({ ...result, redirect: redirectResult, playbackRedirect: playbackRedirectResult, mpegts: mpegtsResult, dash: dashResult, web: webResult, requests: validRequests }, null, 2))
   socket.close()
 } catch (error) {
   const state = cdp ? await cdp.evaluate(`(() => {
@@ -283,10 +453,11 @@ try {
     };
   })()`).catch(() => null) : null
   console.error('Diagnostica smoke test:')
-  console.error(JSON.stringify({ state, requests, browserErrors, electronLog: processLogs.get('Electron') }, null, 2))
+  console.error(JSON.stringify({ state, requests, browserErrors, browserWarnings, electronLog: processLogs.get('Electron') }, null, 2))
   throw error
 } finally {
   for (const child of children.reverse()) child.kill()
   if (mediaServer?.listening) await new Promise((resolve) => mediaServer.close(resolve))
+  if (redirectServer?.listening) await new Promise((resolve) => redirectServer.close(resolve))
   await rm(temporary, { recursive: true, force: true }).catch(() => {})
 }

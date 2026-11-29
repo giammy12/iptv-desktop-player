@@ -5,19 +5,31 @@ const path = require('node:path')
 
 const DEV_URL = process.env.VITE_DEV_SERVER_URL || (!app.isPackaged ? 'http://127.0.0.1:5173' : null)
 const MAX_TEXT_BYTES = 40 * 1024 * 1024
+const DEV_PROXY = process.env.IPTV_DEV_PROXY?.trim()
+if (DEV_PROXY) {
+  // Solo per debug locale: tutto il traffico Chromium passa dal proxy di HTTP Toolkit.
+  app.commandLine.appendSwitch('proxy-server', DEV_PROXY)
+  app.commandLine.appendSwitch('ignore-certificate-errors')
+}
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 const DATA_FILE = () => path.join(app.getPath('userData'), 'iptv-desktop-data.json')
 let mainWindow = null
 let saveQueue = Promise.resolve()
 const streamHeaderOverrides = new Map()
 
+function setHeaderValue(headers, name, value) {
+  const existing = Object.keys(headers).find((key) => key.toLowerCase() === name.toLowerCase())
+  if (existing) delete headers[existing]
+  headers[name] = value
+}
+
 function sanitizedHeaders(source) {
   const result = {}
   if (!source || typeof source !== 'object') return result
   for (const [name, value] of Object.entries(source)) {
     if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) || typeof value !== 'string' || /[\r\n]/.test(value)) continue
-    if (['host', 'content-length', 'connection', 'transfer-encoding'].includes(name.toLowerCase())) continue
-    result[name] = value
+    if (['content-length', 'connection', 'transfer-encoding'].includes(name.toLowerCase())) continue
+    setHeaderValue(result, name, value)
   }
   return result
 }
@@ -353,6 +365,92 @@ function fetchNode(url, options, attempts = 2) {
   return fetchWithRetry(fetch, url, options, attempts)
 }
 
+function probeRequest(rawUrl, headers) {
+  return new Promise((resolve, reject) => {
+    let currentUrl = rawUrl
+    let settled = false
+    let timer = null
+    const sanitized = sanitizedHeaders(headers)
+    const finish = (callback, value) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      callback(value)
+    }
+    const applyHeaders = (targetUrl) => {
+      try {
+        const target = new URL(targetUrl)
+        if (Object.keys(sanitized).length > 0) streamHeaderOverrides.set(target.host, sanitized)
+        else streamHeaderOverrides.delete(target.host)
+      } catch {
+        // URL non valido: nessun override.
+      }
+    }
+    applyHeaders(currentUrl)
+    const request = net.request({ method: 'GET', url: currentUrl, redirect: 'manual' })
+    timer = setTimeout(() => {
+      const error = new Error('Il server non ha risposto in tempo durante l’analisi del flusso')
+      error.name = 'TimeoutError'
+      finish(reject, error)
+      request.abort()
+    }, 15_000)
+    request.on('redirect', (_statusCode, _method, redirectUrl) => {
+      if (settled) return
+      try {
+        const nextUrl = new URL(redirectUrl, currentUrl)
+        if (!['http:', 'https:'].includes(nextUrl.protocol)) {
+          finish(reject, new Error('Redirect verso un protocollo non supportato'))
+          request.abort()
+          return
+        }
+        currentUrl = nextUrl.href
+        applyHeaders(currentUrl)
+        request.followRedirect()
+      } catch (error) {
+        finish(reject, error)
+        request.abort()
+      }
+    })
+    request.on('response', (response) => {
+      if (settled) {
+        response.destroy()
+        return
+      }
+      const rawContentType = response.headers['content-type']
+      const contentType = String(Array.isArray(rawContentType) ? rawContentType[0] : rawContentType || '').toLowerCase()
+      const statusCode = response.statusCode || 0
+      if (contentType.startsWith('video/') || contentType.startsWith('audio/')) {
+        finish(resolve, { statusCode, url: currentUrl, contentType, body: '' })
+        response.destroy()
+        return
+      }
+      let body = ''
+      let received = 0
+      const decoder = new TextDecoder('utf-8')
+      const finishResponse = () => {
+        body += decoder.decode()
+        finish(resolve, { statusCode, url: currentUrl, contentType, body })
+      }
+      response.on('data', (chunk) => {
+        if (received >= 131_072) return
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        const remaining = 131_072 - received
+        const slice = buffer.subarray(0, remaining)
+        body += decoder.decode(slice, { stream: true })
+        received += slice.byteLength
+        if (received >= 131_072) {
+          finishResponse()
+          response.destroy()
+        }
+      })
+      response.on('end', finishResponse)
+      response.on('error', (error) => finish(reject, error))
+    })
+    request.on('error', (error) => finish(reject, error))
+    request.end()
+  })
+}
+
 async function probeStream(rawUrl, options = {}, depth = 0) {
   try {
     const url = new URL(rawUrl)
@@ -362,60 +460,40 @@ async function probeStream(rawUrl, options = {}, depth = 0) {
     const headers = {
       Accept: 'application/dash+xml, application/x-mpegurl, application/vnd.apple.mpegurl, video/*, */*',
     }
-    if (options.headers && typeof options.headers === 'object') {
-      for (const [name, value] of Object.entries(options.headers)) {
-        if (typeof value === 'string' && !/[\r\n]/.test(value) && !['host', 'content-length'].includes(name.toLowerCase())) headers[name] = value
-      }
-    }
+    for (const [name, value] of Object.entries(sanitizedHeaders(options.headers))) setHeaderValue(headers, name, value)
     const userAgent = options.userAgent || url.searchParams.get('forceUserAgent') || undefined
-    if (typeof userAgent === 'string' && userAgent) headers['User-Agent'] = userAgent.slice(0, 500)
-    if (typeof options.referrer === 'string' && options.referrer) headers.Referer = options.referrer.slice(0, 2000)
-    const response = await fetchNetwork(url, {
-      redirect: 'follow',
-      cache: 'no-store',
-      headers,
-      signal: AbortSignal.timeout(15_000),
-    })
-    if (!response.ok) {
-      return { format: 'unknown', error: `Il flusso ha risposto con HTTP ${response.status}` }
+    if (typeof userAgent === 'string' && userAgent) setHeaderValue(headers, 'User-Agent', userAgent.slice(0, 500))
+    if (typeof options.referrer === 'string' && options.referrer) setHeaderValue(headers, 'Referer', options.referrer.slice(0, 2000))
+    const response = await probeRequest(url.href, headers)
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      return { format: 'unknown', error: `Il flusso ha risposto con HTTP ${response.statusCode}` }
     }
-    const contentType = (response.headers.get('content-type') || '').toLowerCase()
-    const finalPath = new URL(response.url).pathname.toLowerCase()
-    let body = ''
-    if (response.body && !contentType.startsWith('video/') && !contentType.startsWith('audio/')) {
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder('utf-8')
-      let received = 0
-      while (received < 131_072) {
-        const { done, value } = await reader.read()
-        if (done) break
-        received += value.byteLength
-        body += decoder.decode(value, { stream: true })
-      }
-      await reader.cancel().catch(() => {})
-      body += decoder.decode()
-    }
+    const responseUrl = response.url || url.href
+    const contentType = response.contentType
+    const finalPath = new URL(responseUrl).pathname.toLowerCase()
+    const body = response.body
     if (contentType.includes('dash+xml') || finalPath.endsWith('.mpd') || /<MPD[\s>]/i.test(body)) {
-      return { format: 'dash', finalUrl: response.url, contentType, referrer: options.referrer }
+      return { format: 'dash', finalUrl: responseUrl, contentType, referrer: options.referrer }
     }
     if (contentType.includes('mpegurl') || finalPath.endsWith('.m3u8') || /^#EXTM3U/i.test(body.trim())) {
-      return { format: 'hls', finalUrl: response.url, contentType, referrer: options.referrer }
+      return { format: 'hls', finalUrl: responseUrl, contentType, referrer: options.referrer }
     }
     if (contentType.includes('mp2t')) {
-      return { format: 'mpegts', finalUrl: response.url, contentType, referrer: options.referrer }
+      return { format: 'mpegts', finalUrl: responseUrl, contentType, referrer: options.referrer }
     }
     if (contentType.startsWith('video/') || /\.(mp4|webm|ogg|ogv)$/i.test(finalPath)) {
-      return { format: 'native', finalUrl: response.url, contentType }
+      return { format: 'native', finalUrl: responseUrl, contentType }
     }
     if (contentType.includes('text/html') || /<html[\s>]/i.test(body)) {
-      const embedded = findMediaUrl(body, response.url)
+      const embedded = findMediaUrl(body, responseUrl)
       if (embedded && depth < 2) {
-        return probeStream(embedded, { ...options, userAgent, referrer: response.url }, depth + 1)
+        return probeStream(embedded, { ...options, userAgent, referrer: responseUrl }, depth + 1)
       }
-      return { format: 'html', finalUrl: response.url, referrer: response.url, contentType }
+      return { format: 'html', finalUrl: responseUrl, referrer: responseUrl, contentType }
     }
-    return { format: 'unknown', finalUrl: response.url, contentType, error: 'Formato del flusso non riconosciuto' }
+    return { format: 'unknown', finalUrl: responseUrl, contentType, error: 'Formato del flusso non riconosciuto' }
   } catch (error) {
+    console.error('Stream probe error:', error)
     return { format: 'unknown', error: networkErrorMessage(error) }
   }
 }
@@ -532,23 +610,35 @@ if (!app.requestSingleInstanceLock()) {
       const requestHeaders = details.requestHeaders
       for (const name of Object.keys(requestHeaders)) {
         const normalized = name.toLowerCase()
-        if (normalized === 'origin' || normalized.startsWith('sec-fetch-') || normalized.startsWith('sec-ch-ua')) {
+        if (normalized === 'origin' || normalized === 'referer' || normalized.startsWith('sec-fetch-') || normalized.startsWith('sec-ch-ua')) {
           delete requestHeaders[name]
         }
       }
       try {
         const overrides = streamHeaderOverrides.get(new URL(details.url).host)
         if (overrides) {
-          for (const [name, value] of Object.entries(overrides)) requestHeaders[name] = value
-        } else {
-          for (const name of Object.keys(requestHeaders)) {
-            if (name.toLowerCase() === 'referer') delete requestHeaders[name]
-          }
+          for (const [name, value] of Object.entries(overrides)) setHeaderValue(requestHeaders, name, value)
         }
       } catch {
         // URL non valido: nessun override.
       }
       callback({ requestHeaders })
+    })
+    session.defaultSession.webRequest.onBeforeRedirect({ urls: ['http://*/*', 'https://*/*'] }, (details) => {
+      try {
+        const sourceHost = new URL(details.url).host
+        const targetHost = new URL(details.redirectURL).host
+        if (sourceHost === targetHost) return
+        const overrides = streamHeaderOverrides.get(sourceHost)
+        if (!overrides) return
+        // Gli header della playlist devono seguire anche il redirect verso il CDN.
+        streamHeaderOverrides.set(targetHost, {
+          ...(streamHeaderOverrides.get(targetHost) || {}),
+          ...overrides,
+        })
+      } catch {
+        // URL non valido: nessun override.
+      }
     })
     session.defaultSession.webRequest.onHeadersReceived({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
       const responseHeaders = { ...(details.responseHeaders || {}) }

@@ -7,10 +7,15 @@
   "main": "main.cjs",
   "desktopName": "IPTV Desktop",
   "type": "module",
+  "engines": {
+    "node": ">=22",
+    "npm": ">=10"
+  },
   "scripts": {
     "dev": "concurrently -k -n VITE,ELECTRON \"vite\" \"wait-on tcp:127.0.0.1:5173 && electron .\"",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run",
+    "test:watch": "vitest",
     "smoke": "node scripts/smoke-test.mjs",
     "build": "npm run typecheck && vite build",
     "dist:win": "npm run build && electron-builder --win nsis",

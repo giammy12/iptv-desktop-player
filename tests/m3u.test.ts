@@ -54,6 +54,114 @@ https://example.com/other.m3u8
     expect(channels[1].headers).toMatchObject({ 'User-Agent': 'Custom Agent', Origin: 'https://example.com' })
   })
 
+  it('preferisce gli header inputstream.adaptive e gestisce Host, EXTHTTP e UA tra virgolette', () => {
+    const playlist = `#EXTM3U
+#EXTINF:-1,Canale adaptive
+#KODIPROP:InputStream.Adaptive.Stream_Headers=user-agent=AdaptiveAgent&Host=live.example.com&Referer=https://ref.example/
+#EXTVLCOPT:http-user-agent="Mozilla/5.0 (Linux; Android 9; AFTKA Build/PS7702.4965N; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/136.0.7103.125 Mobile Safari/537.36"
+#EXTHTTP:{"Cookie":"a=b; c=d","Origin":"https://example.com"}
+https://example.com/live.m3u8
+`
+    const [channel] = parseM3u(playlist, 'adaptive')
+    expect(channel.userAgent).toBe('AdaptiveAgent')
+    expect(channel.referrer).toBe('https://ref.example/')
+    expect(channel.headers).toMatchObject({
+      'user-agent': 'AdaptiveAgent',
+      Host: 'live.example.com',
+      Referer: 'https://ref.example/',
+      Cookie: 'a=b; c=d',
+      Origin: 'https://example.com',
+    })
+  })
+
+  it('rimuove le virgolette dallo user agent EXTVLCOPT', () => {
+    const playlist = `#EXTM3U
+#EXTINF:-1,Canale VLC
+#EXTVLCOPT:http-user-agent="Mozilla/5.0 (Linux; Android 9; AFTKA Build/PS7702.4965N; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/136.0.7103.125 Mobile Safari/537.36"
+#EXTVLCOPT:http-referrer="https://example.com/"
+https://example.com/live.m3u8
+`
+    const [channel] = parseM3u(playlist, 'vlc')
+    expect(channel.userAgent).toBe('Mozilla/5.0 (Linux; Android 9; AFTKA Build/PS7702.4965N; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/136.0.7103.125 Mobile Safari/537.36')
+    expect(channel.referrer).toBe('https://example.com/')
+    expect(channel.headers).toMatchObject({ 'User-Agent': channel.userAgent, Referer: 'https://example.com/' })
+  })
+
+  it('accetta una playlist che inizia con EXTINF senza intestazione EXTM3U', () => {
+    const playlist = `#EXTINF:-1,Canale senza intestazione
+#EXTVLCOPT:http-user-agent=Agent
+https://example.com/live.m3u8
+`
+    const [channel] = parseM3u(playlist, 'no-header')
+    expect(channel.name).toBe('Canale senza intestazione')
+    expect(channel.userAgent).toBe('Agent')
+  })
+
+  it('gestisce EXTM3U anche se arriva dopo EXTINF', () => {
+    const playlist = `#EXTINF:-1,Canale
+#EXTM3U
+#KODIPROP:inputstream.adaptive.license_type=clearkey
+#KODIPROP:inputstream.adaptive.license_key=11111111111111111111111111111111:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+https://example.com/live.mpd
+`
+    const [channel] = parseM3u(playlist, 'header-late')
+    expect(channel.clearKey).toEqual({
+      keyId: '11111111111111111111111111111111',
+      key: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    })
+  })
+
+  it('applica le opzioni scritte prima di EXTINF al canale successivo', () => {
+    const playlist = `#EXTM3U
+#KODIPROP:inputstream.adaptive.license_type=clearkey
+#KODIPROP:inputstream.adaptive.license_key=00f9f3c0783536b8ce4a30a01a52e082:e926f7d45af4f7d154c990eae6a2d937
+#EXTINF:-1 tvg-id="Canale.5.it" group-title="TIVUSAT",Canale 5
+https://live03p-col.msf.cdn.mediaset.net/live/ch-c5/c5-dash-widevine.isml/manifest.mpd
+`
+    const [channel] = parseM3u(playlist, 'leading-options')
+    expect(channel.name).toBe('Canale 5')
+    expect(channel.clearKey).toEqual({
+      keyId: '00f9f3c0783536b8ce4a30a01a52e082',
+      key: 'e926f7d45af4f7d154c990eae6a2d937',
+    })
+    expect(channel.clearKeys).toEqual({
+      '00f9f3c0783536b8ce4a30a01a52e082': 'e926f7d45af4f7d154c990eae6a2d937',
+    })
+  })
+
+  it('legge più chiavi ClearKey da un oggetto JSON', () => {
+    const playlist = `#EXTM3U
+#EXTINF:-1,Canale ClearKey JSON
+#KODIPROP:inputstream.adaptive.license_type=clearkey
+#KODIPROP:inputstream.adaptive.license_key={"01018590ee8718d526c3da96f22216fc":"b0cddac881058d9cc5e057dbac7ed826","0102259b1109135dc496194857380cf8":"0eec99deb59dc6991c6c7cea4c41a64a","0105514f047e00d36707f85733467540":"0bce29919b693f9499d4ac95819d41df","01000c556114ed472c4affc91caf1bac":"76b1c243b54f48913970a922b17c2c7e"}
+https://example.com/clear.mpd
+`
+    const [channel] = parseM3u(playlist, 'clearkey-json')
+    expect(channel.clearKeys).toEqual({
+      '01018590ee8718d526c3da96f22216fc': 'b0cddac881058d9cc5e057dbac7ed826',
+      '0102259b1109135dc496194857380cf8': '0eec99deb59dc6991c6c7cea4c41a64a',
+      '0105514f047e00d36707f85733467540': '0bce29919b693f9499d4ac95819d41df',
+      '01000c556114ed472c4affc91caf1bac': '76b1c243b54f48913970a922b17c2c7e',
+    })
+    expect(channel.clearKey).toEqual({
+      keyId: '01018590ee8718d526c3da96f22216fc',
+      key: 'b0cddac881058d9cc5e057dbac7ed826',
+    })
+  })
+
+  it('legge le chiavi ClearKey url-encoded e gli header dopo il pipe', () => {
+    const playlist = `#EXTM3U
+#EXTINF:-1,Canale ClearKey headers
+#KODIPROP:inputstream.adaptive.license_type=clearkey
+#KODIPROP:inputstream.adaptive.license_key=11111111111111111111111111111111:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa%7CUser-Agent=LicenseAgent&Referer=https://license.example/
+https://example.com/clear.mpd
+`
+    const [channel] = parseM3u(playlist, 'clearkey-headers')
+    expect(channel.clearKeys).toEqual({ '11111111111111111111111111111111': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' })
+    expect(channel.userAgent).toBe('LicenseAgent')
+    expect(channel.referrer).toBe('https://license.example/')
+  })
+
   it('estrae più coppie ClearKey dalla stessa stringa', () => {
     const playlist = `#EXTM3U
 #EXTINF:-1,Multi key

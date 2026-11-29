@@ -17,6 +17,7 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           if (!id.includes('node_modules')) return
+          if (id.includes('mpegts.js')) return 'mpegts-player'
           if (id.includes('shaka-player')) return 'shaka-player'
           if (id.includes('react-dom') || id.includes('/react/') || id.includes('/scheduler/')) return 'react-vendor'
           if (id.includes('fast-xml-parser')) return 'xmltv'
