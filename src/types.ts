@@ -8,6 +8,7 @@ export interface Playlist {
   fileName?: string
   channelCount: number
   lastUpdated?: string
+  lastRefreshAttempt?: string
 }
 
 export interface Channel {

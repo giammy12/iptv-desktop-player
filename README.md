@@ -5,7 +5,7 @@ App desktop per Windows e Linux che riproduce liste IPTV in formato **M3U/M3U8**
 ## Funzioni
 
 - Import di playlist da URL HTTP/HTTPS o da file locale `.m3u` / `.m3u8`.
-- Aggiornamento delle playlist remote.
+- Aggiornamento automatico delle playlist remote: controllo all’avvio e ogni ora, con refresh quando l’ultimo download ha più di 24 ore. In caso di errore viene ritentato dopo un’ora.
 - Lettura di `tvg-id`, `tvg-name`, `tvg-logo`, `group-title` e opzioni VLC `http-user-agent` / `http-referrer`.
 - Supporto a header personalizzati tramite `#EXTVLCOPT`, `#EXTHTTP`, `#KODIPROP inputstream.adaptive.stream_headers` / `manifest_headers` e parametri dopo `|` nell’URL. Gli header `inputstream.adaptive` hanno precedenza sugli altri formati.
 - Tipo di player dichiarato dalla lista tramite `#KODIPROP manifest_type` / `file_type` per ogni canale.
@@ -125,6 +125,14 @@ https://esempio.it/rai1.m3u8
 | `Alt` + `←` / `→` | Canale precedente / successivo |
 | `Spazio` | Play / pausa |
 | `Esc` | Chiudi guida o finestra |
+
+## Aggiornamento automatico
+
+Le playlist importate da URL vengono riscaricate automaticamente quando sono più vecchie di 24 ore. Il controllo avviene 5 secondi dopo l’avvio e poi ogni ora mentre l’app resta aperta. Se un aggiornamento fallisce, viene ritentato dopo un’ora.
+
+Le playlist importate da file locale non vengono aggiornate automaticamente.
+
+Se l’app è chiusa non può eseguire download in background: il refresh viene eseguito alla successiva apertura.
 
 ## Note tecniche
 

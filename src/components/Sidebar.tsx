@@ -83,7 +83,7 @@ export function Sidebar({
           {data.playlists.map((playlist) => (
             <div className={`playlist-item ${activePlaylistId === playlist.id ? 'is-active' : ''}`} key={playlist.id}>
               <button className="playlist-select" onClick={() => onPlaylistChange(playlist.id)} title={playlist.name}>
-                <ListVideo size={17} /><span><strong>{playlist.name}</strong><small>{playlist.channelCount} canali</small></span>
+                <ListVideo size={17} /><span><strong>{playlist.name}</strong><small>{playlist.channelCount} canali{playlist.type === 'url' ? ' · auto 24h' : ''}</small></span>
               </button>
               <div className="playlist-actions">
                 {playlist.type === 'url' && (
