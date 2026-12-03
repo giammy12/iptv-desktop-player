@@ -23,6 +23,16 @@ App desktop per Windows e Linux che riproduce liste IPTV in formato **M3U/M3U8**
 
 > Usa esclusivamente playlist e flussi che hai il diritto di utilizzare. L'app non include contenuti, abbonamenti o liste IPTV.
 
+## Installazione su Windows
+
+Scarica l'installer dall'ultima Release:
+
+```text
+https://github.com/giammy12/iptv-desktop-player/releases/latest
+```
+
+Guida completa: [`docs/INSTALLAZIONE.md`](docs/INSTALLAZIONE.md).
+
 ## Requisiti
 
 - Node.js 22 o successivo (la versione consigliata è in `.nvmrc`)
